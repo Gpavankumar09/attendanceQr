@@ -1,0 +1,310 @@
+---
+create_attendance_session:
+  description: "Generate a new attendance session for Faculty {faculty_id}, Subject
+    {subject_id}, Class {class_id}. \n\nProduce the following components:\n1. A unique
+    session_id in UUID v4 format (e.g., \"a3f2e1b0-...\")\n2. A QR code payload: base64-encoded
+    token combining session_id + faculty_id + subject_id + UTC timestamp, set to expire
+    in exactly 5 minutes from creation time\n3. Session metadata: start_time (current
+    UTC ISO 8601), class details, session_status: ACTIVE\n4. qr_expiry_timestamp:
+    UTC ISO 8601 timestamp exactly 5 minutes ahead\n\nValidation rule: Confirm no
+    duplicate ACTIVE session exists for the same subject_id + class_id combination
+    before proceeding. If a duplicate would exist, mark the session as DUPLICATE_BLOCKED
+    and explain.\n\nReturn a fully structured JSON payload for use by downstream agents."
+  expected_output: |-
+    A structured JSON object containing:
+    {
+      "session_id": "UUID v4 string",
+      "qr_token": "base64-encoded token string",
+      "qr_expiry_timestamp": "UTC ISO 8601 timestamp (now + 5 min)",
+      "faculty_id": "{faculty_id}",
+      "subject_id": "{subject_id}",
+      "class_id": "{class_id}",
+      "session_status": "ACTIVE",
+      "created_at": "UTC ISO 8601 timestamp",
+      "duplicate_check": "PASSED"
+    }
+  agent: attendance_session_manager
+verify_network_access:
+  description: |-
+    Validate the student's network and location context against campus security rules for the session identified by QR token {qr_token}.
+
+    Perform THREE independent checks:
+
+    CHECK 1 — WiFi SSID Validation:
+    Verify that {wifi_ssid} matches one of the approved campus network names: "CampusNet", "UniSecure", "AcademicWiFi", "Campus-5G", "UniWireless". SSID matching is case-insensitive. Mark PASS or FAIL with reason.
+
+    CHECK 2 — IP Address Range Validation:
+    Verify that {student_ip} falls within approved campus IP ranges:
+    - 192.168.0.0/16 (campus LAN)
+    - 10.0.0.0/8 (campus internal)
+    - 172.16.0.0/12 (campus extended)
+    If the IP is a public/external IP, mark FAIL. Mark PASS or FAIL with reason.
+
+    CHECK 3 — GPS Geofence Validation:
+    Verify that coordinates ({latitude}, {longitude}) are within 500 meters of the campus center. Use approximate Haversine distance reasoning. Campus center is defined as lat: 28.6139, lon: 77.2090 (configurable reference point). Mark PASS or FAIL with distance estimate.
+
+    FINAL VERDICT: Return AUTHORIZED only if ALL THREE checks PASS. If any check fails, return UNAUTHORIZED with the specific failure reason(s).
+  expected_output: |-
+    A JSON object:
+    {
+      "verification_status": "AUTHORIZED | UNAUTHORIZED",
+      "ip_check": "PASS | FAIL",
+      "ip_check_reason": "explanation",
+      "wifi_check": "PASS | FAIL",
+      "wifi_check_reason": "explanation",
+      "geo_check": "PASS | FAIL",
+      "geo_check_reason": "distance estimate and result",
+      "failure_reason": "combined failure summary if UNAUTHORIZED, else null",
+      "student_ip": "{student_ip}",
+      "student_location_coords": {"latitude": "{latitude}", "longitude": "{longitude}"},
+      "qr_token_validated": "{qr_token}"
+    }
+  agent: campus_access_validator
+  context:
+  - create_attendance_session
+validate_student_identity:
+  description: |-
+    PREREQUISITE: Only proceed if the previous task (Verify Network Access) returned verification_status: AUTHORIZED. If UNAUTHORIZED, immediately return INVALID_STUDENT with rejection_reason: "Network access denied".
+
+    Validate student {student_id} against the Google Sheets database (spreadsheet_id: {spreadsheet_id}):
+
+    STEP 1 — Registration Check:
+    Read the "Students" sheet (range: Students!A:F). Find the row where student_id matches {student_id}. Confirm:
+    - Student exists in the sheet
+    - enrollment_status column = "ACTIVE"
+    - Extract student_name and student_email from the row.
+
+    STEP 2 — Class Enrollment Check:
+    Read the "ClassEnrollments" sheet (range: ClassEnrollments!A:D). Find a row where student_id = {student_id} AND class_id = {class_id} AND subject_id = {subject_id}. Confirm the enrollment record exists and is active.
+
+    STEP 3 — Duplicate Attendance Check:
+    Read the "AttendanceLogs" sheet (range: AttendanceLogs!A:N). Check if any row contains the same session_id (from context Task 1) AND student_id = {student_id}. If found, set duplicate_detected: true.
+
+    FINAL VERDICT: Return VALID_STUDENT only if all three checks pass. Otherwise return INVALID_STUDENT with specific rejection_reason.
+  expected_output: |-
+    A JSON object:
+    {
+      "validation_status": "VALID_STUDENT | INVALID_STUDENT",
+      "student_id": "{student_id}",
+      "student_name": "retrieved from sheet",
+      "student_email": "retrieved from sheet",
+      "enrollment_verified": true,
+      "duplicate_detected": false,
+      "rejection_reason": "null if valid, specific reason if invalid",
+      "checks_performed": ["registration", "class_enrollment", "duplicate_detection"]
+    }
+  agent: identity_validation_specialist
+  context:
+  - create_attendance_session
+  - verify_network_access
+record_attendance:
+  description: |-
+    PREREQUISITE: Only proceed if Task 3 (Validate Student Identity) returned validation_status: VALID_STUDENT. If INVALID_STUDENT, immediately return ATTENDANCE_REJECTED with the rejection_reason from Task 3.
+
+    STEP 1 — Final Duplicate Check:
+    Read "AttendanceLogs" sheet in spreadsheet {spreadsheet_id} (range: AttendanceLogs!A:N). Verify no row matches both session_id (from Task 1) AND student_id (from Task 3 context). If duplicate found, return ATTENDANCE_REJECTED with reason: "Duplicate record detected on final check".
+
+    STEP 2 — Write Attendance Record:
+    Append a new row to "AttendanceLogs" sheet with these columns in order:
+    [session_id, student_id, student_name, subject_id, class_id, faculty_id, timestamp (current UTC ISO8601), ip_address ({student_ip}), wifi_ssid ({wifi_ssid}), latitude ({latitude}), longitude ({longitude}), qr_token ({qr_token}), status: "PRESENT", audit_hash (SHA256-style hash string of session_id+student_id+timestamp)]
+
+    STEP 3 — Write Audit Trail:
+    Append a new row to "AuditTrail" sheet with:
+    [audit_id (UUID), action: "ATTENDANCE_RECORDED", session_id, student_id, faculty_id, subject_id, class_id, timestamp, ip_address, result: "SUCCESS", agent: "Attendance Recorder"]
+
+    STEP 4 — Calculate today's approximate attendance percentage for this class by reading total present records vs total enrolled students for {class_id} today.
+  expected_output: |-
+    A JSON object:
+    {
+      "record_status": "ATTENDANCE_SAVED | ATTENDANCE_REJECTED",
+      "session_id": "from Task 1",
+      "student_id": "{student_id}",
+      "student_name": "from Task 3",
+      "subject_id": "{subject_id}",
+      "class_id": "{class_id}",
+      "timestamp": "UTC ISO 8601",
+      "attendance_percentage_today": "percentage string e.g. 72%",
+      "audit_entry_written": true,
+      "rejection_reason": "null if saved, reason if rejected"
+    }
+  agent: attendance_recorder
+  context:
+  - verify_network_access
+  - validate_student_identity
+generate_attendance_analytics:
+  description: |-
+    Read all attendance records from spreadsheet {spreadsheet_id} and produce comprehensive analytics for {subject_id} and {class_id}.
+
+    DATA SOURCES:
+    - Read "AttendanceLogs" sheet (range: AttendanceLogs!A:N) — all attendance entries
+    - Read "Students" sheet (range: Students!A:F) — full student roster for the class
+
+    COMPUTATIONS:
+
+    1. PER-STUDENT ATTENDANCE PERCENTAGE:
+    For each student in {class_id} enrolled in {subject_id}, calculate:
+       attendance_% = (classes_attended / total_classes_held) * 100
+       Round to 2 decimal places.
+
+    2. CLASS-LEVEL ATTENDANCE TODAY:
+    Count PRESENT records for {class_id} + {subject_id} with today's date. Divide by total enrolled students.
+
+    3. TRAILING 4-WEEK TREND:
+    Group attendance by week (last 4 weeks). Calculate weekly attendance rate per week. Determine trend direction: IMPROVING / DECLINING / STABLE.
+
+    4. SHORTAGE RISK ANALYSIS:
+    - Below threshold (< 75%): list all students with their current %
+    - At-risk zone (70–75%): list students with predicted weeks until shortage
+    - Predict students likely to fall below 75% within 2 weeks if their current skip rate continues
+
+    5. TOP 5 ABSENTEES:
+    List the 5 students with the lowest attendance percentage.
+  expected_output: |-
+    A comprehensive JSON:
+    {
+      "subject_id": "{subject_id}",
+      "class_id": "{class_id}",
+      "analytics_timestamp": "UTC ISO 8601",
+      "total_students_analyzed": number,
+      "total_classes_held": number,
+      "class_attendance_rate_today": "percentage string",
+      "class_attendance_trend": "IMPROVING | DECLINING | STABLE",
+      "weekly_breakdown": [{"week": "week label", "rate": "percentage"}],
+      "students_below_threshold": [{"student_id": "", "name": "", "percentage": ""}],
+      "at_risk_students": [{"student_id": "", "name": "", "percentage": "", "predicted_shortfall_weeks": number}],
+      "top_absentees": [{"student_id": "", "name": "", "percentage": ""}],
+      "shortage_alert_count": number,
+      "at_risk_count": number
+    }
+  agent: attendance_intelligence_analyst
+  context:
+  - record_attendance
+update_attendance_dashboard:
+  description: |-
+    Using analytics data from the Generate Attendance Analytics task, update the "Dashboard" sheet in spreadsheet {spreadsheet_id} with the latest metrics.
+
+    CELLS TO UPDATE (use the update_values tool for each write):
+
+    Row 2 — Summary metrics for {subject_id}:
+    - Dashboard!B2 → class_attendance_rate_today (from analytics)
+    - Dashboard!C2 → present_count (students marked PRESENT today)
+    - Dashboard!D2 → absent_count (total_enrolled - present_count)
+    - Dashboard!E2 → shortage_alert_count (students below 75%)
+    - Dashboard!F2 → at_risk_count (students in 70–75% zone)
+    - Dashboard!G2 → class_attendance_trend (IMPROVING/DECLINING/STABLE)
+    - Dashboard!H2 → last_updated_timestamp (current UTC ISO 8601)
+
+    Per-subject summary row — find or create the row for {subject_id} in Dashboard!A:H and update all metric columns.
+
+    Confirm all writes succeed. If any write fails, log the failed cell and continue with remaining writes.
+
+    Return a summary of what was updated.
+  expected_output: |-
+    A JSON object:
+    {
+      "dashboard_updated": true,
+      "spreadsheet_id": "{spreadsheet_id}",
+      "metrics_written": ["Dashboard!B2", "Dashboard!C2", "Dashboard!D2", "Dashboard!E2", "Dashboard!F2", "Dashboard!G2", "Dashboard!H2"],
+      "class_attendance_rate": "percentage from analytics",
+      "present_count": number,
+      "absent_count": number,
+      "shortage_alerts": number,
+      "at_risk_count": number,
+      "trend": "IMPROVING | DECLINING | STABLE",
+      "last_updated_timestamp": "UTC ISO 8601",
+      "failed_writes": []
+    }
+  agent: dashboard_data_coordinator
+  context:
+  - generate_attendance_analytics
+generate_attendance_reports:
+  description: |-
+    Based on analytics from the Generate Attendance Analytics task and dashboard data from Update Attendance Dashboard, generate two professional attendance reports for report type: {report_type}.
+
+    REPORT 1 — Google Sheets Spreadsheet Report:
+    Create a new spreadsheet titled: "AttendAI - {report_type} Report - {subject_id} - [current date]"
+
+    Structure with the following named sheets (use create_spreadsheet and populate content):
+    - Sheet "Summary": class_id, subject_id, faculty_id, report_type, period, class_attendance_rate, shortage_count, at_risk_count, generated_at
+    - Sheet "Per-Student Attendance": student_id, student_name, classes_attended, total_classes, attendance_%, status (SAFE/AT-RISK/SHORTAGE)
+    - Sheet "Shortage Alerts": students below 75% with name, percentage, classes_needed_to_recover
+    - Sheet "Attendance Trends": weekly breakdown data (4 weeks) with rates
+    - Sheet "Raw Summary Stats": all key analytics fields from the analytics task
+
+    REPORT 2 — Google Docs Narrative Report:
+    Create a document titled: "AttendAI Attendance Report - {report_type} - {subject_id}"
+
+    Include these sections in the document content:
+    1. Header: AttendAI Attendance Report | {report_type} | {subject_id} | {class_id} | Generated: [date]
+    2. Executive Summary: 2-3 paragraphs summarizing attendance health
+    3. Key Metrics Table: attendance rate, present/absent counts, trend, shortage count
+    4. Shortage Alert Section: list all students below 75% with details
+    5. At-Risk Students: students in 70–75% zone with predictions
+    6. Trend Analysis: 4-week weekly trend narrative
+    7. Recommendations: 3–5 actionable recommendations for faculty
+    8. Footer: Generated by AttendAI Smart Attendance System
+  expected_output: |-
+    A JSON object:
+    {
+      "spreadsheet_report_url": "Google Sheets URL",
+      "spreadsheet_report_id": "spreadsheet ID",
+      "doc_report_url": "Google Docs URL",
+      "doc_report_id": "document ID",
+      "report_type": "{report_type}",
+      "subject_id": "{subject_id}",
+      "class_id": "{class_id}",
+      "faculty_id": "{faculty_id}",
+      "report_generated_at": "UTC ISO 8601",
+      "students_covered": number,
+      "period_covered": "date range string",
+      "sheets_created": ["Summary", "Per-Student Attendance", "Shortage Alerts", "Attendance Trends", "Raw Summary Stats"]
+    }
+  agent: report_generation_specialist
+  context:
+  - generate_attendance_analytics
+  - update_attendance_dashboard
+send_attendance_notifications:
+  description: "Using data from Record Attendance (Task 4), Generate Attendance Analytics
+    (Task 5), and Generate Attendance Reports (Task 7), deliver the following notifications
+    across channels:\n\nEMAIL NOTIFICATIONS (via Gmail):\n\n1. ATTENDANCE CONFIRMATION
+    → to {student_email}:\nSubject: \"✅ Attendance Confirmed — {subject_id}\"\nBody:
+    Dear [student_name], your attendance for [subject_id] on [date] has been successfully
+    recorded. Your current attendance: [attendance_%]. Session ID: [session_id].\n\n2.
+    LOW ATTENDANCE WARNING (only if student % < 75%) → to {student_email}:\nSubject:
+    \"⚠️ Low Attendance Alert — {subject_id}\"\nBody: Your attendance has dropped
+    to [%]. You need [X] more classes to reach 75%. Risk of shortage in [N] weeks
+    if current pattern continues.\n\n3. FACULTY SUMMARY → to {faculty_email}:\nSubject:
+    \"\U0001F4CA Class Attendance Summary — {subject_id} | {class_id}\"\nBody: Today's
+    class attendance rate: [%]. Students below threshold: [N]. Report links: [spreadsheet_url]
+    | [doc_url]. Dashboard: [link].\n\n4. ADMIN CRITICAL ALERT (only if shortage_alert_count
+    > 5) → to {admin_email}:\nSubject: \"\U0001F6A8 Critical Attendance Alert — {class_id}\"\nBody:
+    [N] students in {class_id} are below the 75% attendance threshold. Immediate academic
+    intervention recommended.\n\nSLACK NOTIFICATIONS (to {slack_channel}):\n\n5. SHORTAGE
+    ALERT (if shortage_alert_count > 0):\nPost: \"\U0001F6A8 *Attendance Shortage
+    Alert* | {subject_id} | {class_id} | [N] students below 75% threshold. @faculty
+    please review immediately.\"\n\n6. DAILY SUMMARY:\nPost: \"\U0001F4CA *Daily Attendance
+    Summary* | {subject_id} | Class: {class_id} | Today's Rate: [%] | Trend: [trend]
+    | At-Risk: [N] | Reports: [spreadsheet_url]\"\n\nLog all notification results
+    (success/fail) per channel and recipient."
+  expected_output: |-
+    A JSON object:
+    {
+      "notifications_sent": [
+        {"channel": "email", "recipient": "{student_email}", "type": "attendance_confirmation", "status": "SENT | FAILED"},
+        {"channel": "email", "recipient": "{student_email}", "type": "low_attendance_warning", "status": "SENT | SKIPPED | FAILED"},
+        {"channel": "email", "recipient": "{faculty_email}", "type": "faculty_summary", "status": "SENT | FAILED"},
+        {"channel": "email", "recipient": "{admin_email}", "type": "critical_alert", "status": "SENT | SKIPPED | FAILED"},
+        {"channel": "slack", "recipient": "{slack_channel}", "type": "shortage_alert", "status": "SENT | SKIPPED | FAILED"},
+        {"channel": "slack", "recipient": "{slack_channel}", "type": "daily_summary", "status": "SENT | FAILED"}
+      ],
+      "email_count": number,
+      "slack_count": number,
+      "failed_notifications": [],
+      "skipped_notifications": ["reason for each skip"],
+      "notification_timestamp": "UTC ISO 8601"
+    }
+  agent: communication_manager
+  context:
+  - record_attendance
+  - generate_attendance_analytics
+  - generate_attendance_reports
